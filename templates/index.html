@@ -100,6 +100,7 @@ a{color:var(--cy);text-decoration:none}
    <div class="cell"><div class="lbl">Cum. disp</div><div class="v num" id="disp">--</div></div>
    <div class="cell"><div class="lbl">ETA</div><div class="v num" id="eta">--</div></div>
   </div>
+  <div class="hint" id="tof" style="margin-top:9px">raw ToF &mdash;</div>
   <canvas id="spark" width="700" height="144"></canvas>
  </div>
 
@@ -129,24 +130,29 @@ var CLR=['#34d399','#fbbf24','#fb923c','#f43f5e'],NAM=['NORMAL','WATCH','WARNING
 var hist=[],MAXH=70,lastOk=0;
 function $(i){return document.getElementById(i)}
 function fx(v,n){return (v==null||v==='' ||isNaN(v))?'--':Number(v).toFixed(n)}
+function sizeCanvas(){
+ var c=$('spark'),w=c.clientWidth||700,dpr=Math.min(2,window.devicePixelRatio||1);
+ c.width=Math.round(w*dpr);c.height=Math.round(72*dpr);
+}
 function draw(){
  var c=$('spark'),x=c.getContext('2d'),W=c.width,H=c.height;
  x.clearRect(0,0,W,H);
- if(hist.length<2)return;
+ if(!hist.length)return;
  var mn=Math.min.apply(null,hist),mx=Math.max.apply(null,hist);
- var pad=(mx-mn)*0.4+0.8;mn-=pad;mx+=pad;
- var px=function(i){return i*(W-6)/(MAXH-1)+3};
+ if(mx-mn<0.5){var m0=(mx+mn)/2;mn=m0-0.5;mx=m0+0.5}   /* flat data sits mid-card, not on the floor */
+ var pad=(mx-mn)*0.4+0.3;mn-=pad;mx+=pad;
+ var n=hist.length;
+ var px=function(i){return n<2?W-6:3+i*(W-6)/(n-1)};
  var py=function(v){return H-8-((v-mn)/(mx-mn))*(H-16)};
  var g=x.createLinearGradient(0,0,0,H);
  g.addColorStop(0,'rgba(34,211,238,.34)');g.addColorStop(1,'rgba(34,211,238,0)');
- x.beginPath();x.moveTo(px(MAXH-hist.length),H);
- for(var i=0;i<hist.length;i++)x.lineTo(px(MAXH-hist.length+i),py(hist[i]));
- x.lineTo(px(MAXH-1),H);x.closePath();x.fillStyle=g;x.fill();
+ x.beginPath();x.moveTo(px(0),H);
+ for(var i=0;i<n;i++)x.lineTo(px(i),py(hist[i]));
+ x.lineTo(px(n-1),H);x.closePath();x.fillStyle=g;x.fill();
  x.beginPath();
- for(i=0;i<hist.length;i++){var X=px(MAXH-hist.length+i),Y=py(hist[i]);i?x.lineTo(X,Y):x.moveTo(X,Y)}
+ for(i=0;i<n;i++){var X=px(i),Y=py(hist[i]);i?x.lineTo(X,Y):x.moveTo(X,Y)}
  x.strokeStyle='#22d3ee';x.lineWidth=2.4;x.lineJoin='round';x.stroke();
- var lx=px(MAXH-1),ly=py(hist[hist.length-1]);
- x.beginPath();x.arc(lx,ly,4,0,7);x.fillStyle='#22d3ee';x.fill();
+ x.beginPath();x.arc(px(n-1),py(hist[n-1]),4.5,0,7);x.fillStyle='#22d3ee';x.fill();
 }
 function bars(){var h=$('sig');while(h.children.length<10)h.appendChild(document.createElement('i'));return h.children}
 function render(d){
@@ -168,6 +174,12 @@ function render(d){
 
  $('vel').textContent=fx(d.vel,2)+' mm/h';
  $('disp').textContent=fx(d.disp,1)+' mm';
+ if(d._distA!=null&&!isNaN(d._distA)){
+  $('tof').textContent='raw ToF '+fx(d._distA,1)+' mm  \u2192  '+fx(d.disp,1)+' mm vs baseline';
+  $('tof').title='ToF distance is measured directly; displacement is that distance minus the start-up baseline.';
+ }else{
+  $('tof').textContent='raw ToF not in cloud telemetry \u2014 shown on the LAN feed';
+ }
  $('eta').textContent=(d.eta>0)?fx(d.eta,1)+' h':'stable';
  $('rssi').textContent=(d.rssi!=null)?d.rssi+' dBm':'--';
  $('cnt').textContent=(d.count!=null)?d.count:'--';
@@ -191,15 +203,32 @@ function render(d){
   $('stalebox').style.display='none';lastOk=Date.now();
  }
  $('age').textContent='now';
+ if(!d._stale&&d.fos!=null){try{localStorage.setItem('ss_last',JSON.stringify({t:Date.now(),d:d}))}catch(e){}}
 }
+var lastSample=null;
 function tick(){
  fetch('/api/latest?t='+Date.now(),{cache:'no-store'})
-  .then(function(r){return r.json()}).then(render)
+  .then(function(r){return r.json()}).then(function(d){
+     if(d&&d.fos!=null){lastSample=d;}
+     render(d);
+  })
   .catch(function(){
-   if(Date.now()-lastOk>8000){$('dot').className='dot off';$('ltxt').textContent='NO LINK';}
+   /* No server answer (cold start, offline). Fall back to the last sample this
+      browser saw, and label it honestly instead of freezing silently. */
+   var c=null;
+   try{c=JSON.parse(localStorage.getItem('ss_last')||'null')}catch(e){}
+   if(c&&c.d){
+    var o={};for(var k in c.d)o[k]=c.d[k];
+    o._stale=true;o._age_s=(Date.now()-c.t)/1000;
+    render(o);
+   }else if(Date.now()-lastOk>8000){
+    $('dot').className='dot off';$('ltxt').textContent='NO LINK';
+   }
   });
 }
+sizeCanvas();draw();
+window.addEventListener('resize',function(){sizeCanvas();draw()});
 tick();setInterval(tick,3000);
 </script>
-</body>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a675df0efef43f9a',t:'MTc5NjgzODgyNw=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a675df0efef43f9a',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
 </html>
