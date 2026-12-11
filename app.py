@@ -25,14 +25,14 @@ import time
 import urllib.error
 import urllib.request
 
-from flask import Flask, jsonify, render_template, Response
+from flask import Flask, jsonify, request, Response
 
 # =============================== EDIT THIS BLOCK =============================
 # Nothing else in this file needs changing. Fill in one or both sources,
 # save, then run:  python app.py
-FILL_USER    = "madivalshridhar1@gmail.com"                       # ThingsBoard login (cloud source)
-FILL_PASS    = "17Mar2006"                       # ThingsBoard password
-FILL_GATEWAY = "http://10.246.98.218"                       # e.g. "http://10.246.98.218" (LAN source)
+FILL_USER    = ""                       # ThingsBoard login (cloud source)
+FILL_PASS    = ""                       # ThingsBoard password
+FILL_GATEWAY = ""                       # e.g. "http://10.246.98.218" (LAN source)
 FILL_HOST    = "https://eu.thingsboard.cloud"   # must keep the "eu."
 # ============================================================================
 
@@ -45,10 +45,558 @@ TB_DEVICE = os.environ.get("TB_DEVICE", "SLOPE-SENSE-GW")
 GATEWAY_URL = os.environ.get("GATEWAY_URL", FILL_GATEWAY).rstrip("/")
 PORT = int(os.environ.get("PORT", "5000"))
 
+# On Vercel the LAN source is nonsense: a 10.x/192.168.x address is private and
+# the function runs on someone else's servers. Vercel sets VERCEL=1, so drop it
+# instead of waiting for a timeout on every request.
+ON_VERCEL = bool(os.environ.get("VERCEL"))
+if ON_VERCEL:
+    GATEWAY_URL = ""
+
 KEYS = ["fos", "vel", "disp", "eta", "state", "rssi", "snr", "count"]
+
+# ---- rain / trigger layer (forecast + antecedent); see weather.py
+try:
+    import weather as weather_mod
+except Exception:                        # pragma: no cover - keeps app usable
+    weather_mod = None
+# The slope node (node 1) also serves /json on the LAN. It is not a decision
+# source here - the state still comes from the gateway/cloud - but its two soil
+# probes and its raw ToF distance are what the rain threshold and the "raw ToF"
+# line need. Best effort: if it is unreachable the page simply has fewer fields.
+SLOPE_URL = os.environ.get("SLOPE_URL", "").rstrip("/")
+RAIN_LAT = float(os.environ.get("RAIN_LAT", "14.0100"))   # Bhatkal
+RAIN_LON = float(os.environ.get("RAIN_LON", "74.4900"))
+
+# ---------------------------------------------------------------- the page
+# templates/index.html is the source you edit. It is ALSO embedded below, so a
+# deploy that uploads only app.py still works - Flask's render_template() would
+# raise TemplateNotFound (a 500) when the folder is missing, which is exactly
+# what a flat drag-and-drop upload produces.
+_TPL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates", "index.html")
+_EMBEDDED_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SLOPE-SENSE · live slope stability</title>
+<style>
+:root{
+  --bg:#070d1a;--bg2:#0b1426;--card:rgba(17,26,46,.86);--edge:rgba(148,163,184,.16);
+  --ink:#e8eefa;--dim:#8ea0bb;--faint:#5d6f8c;
+  --cyan:#22d3ee;--lime:#a3e635;--amber:#fbbf24;--orange:#fb923c;--rose:#fb7185;
+  --ok:#34d399;--warn:#fbbf24;--crit:#fb7185;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,system-ui,sans-serif;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{
+  background:
+    radial-gradient(1100px 600px at 12% -8%,rgba(34,211,238,.13),transparent 60%),
+    radial-gradient(900px 520px at 92% 0%,rgba(163,230,53,.09),transparent 55%),
+    linear-gradient(180deg,var(--bg2),var(--bg) 45%);
+  color:var(--ink);font-family:var(--sans);-webkit-font-smoothing:antialiased;
+  min-height:100vh;padding:18px 16px 40px;
+}
+.wrap{max-width:1180px;margin:0 auto}
+
+/* ---------- top bar ---------- */
+.top{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:18px}
+.brand{display:flex;align-items:center;gap:11px}
+.brand svg{width:34px;height:34px;flex:none}
+.brand b{font-size:19px;letter-spacing:.14em;font-weight:800;
+  background:linear-gradient(92deg,#e8eefa,#7ee7f7 55%,#a3e635);
+  -webkit-background-clip:text;background-clip:text;color:transparent}
+.brand i{display:block;font-style:normal;font-size:10.5px;letter-spacing:.22em;color:var(--faint);margin-top:2px}
+.spacer{flex:1}
+.chip{display:inline-flex;align-items:center;gap:7px;padding:6px 11px;border-radius:999px;
+  background:rgba(255,255,255,.05);border:1px solid var(--edge);font-size:11.5px;
+  letter-spacing:.09em;color:var(--dim);text-transform:uppercase}
+.chip b{color:var(--ink);font-weight:600;letter-spacing:.04em;text-transform:none}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 4px rgba(52,211,153,.16)}
+.dot.stale{background:var(--warn);box-shadow:0 0 0 4px rgba(251,191,36,.16);animation:none}
+.dot.off{background:var(--rose);box-shadow:0 0 0 4px rgba(251,113,133,.16)}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+.live .dot{animation:pulse 2.4s ease-in-out infinite}
+
+/* ---------- cards ---------- */
+.card{background:var(--card);border:1px solid var(--edge);border-radius:18px;
+  padding:18px 20px;backdrop-filter:blur(6px)}
+.lbl{font-size:10.5px;letter-spacing:.16em;color:var(--faint);text-transform:uppercase;font-weight:600}
+.num{font-variant-numeric:tabular-nums;font-feature-settings:"tnum"}
+.hint{font-size:12px;color:var(--dim);line-height:1.5}
+
+/* ---------- hero ---------- */
+.hero{display:grid;grid-template-columns:230px 1fr 190px;gap:22px;align-items:center;margin-bottom:14px}
+@media(max-width:900px){.hero{grid-template-columns:230px 1fr}}
+@media(max-width:680px){.hero{grid-template-columns:1fr}.ladder{border-left:0;padding-left:0}}
+.ring{position:relative;width:210px;height:210px;margin:0 auto}
+.ring svg{transform:rotate(-90deg)}
+.ring .val{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center}
+.ring .val b{font-size:52px;font-weight:700;letter-spacing:-.02em;line-height:1}
+.ring .val span{font-size:10.5px;letter-spacing:.2em;color:var(--faint);margin-top:7px}
+.state{font-size:34px;font-weight:750;letter-spacing:-.01em;margin:2px 0 6px}
+.stateSub{font-size:14.5px;color:var(--dim);line-height:1.6;max-width:52ch}
+.pills{display:flex;gap:8px;flex-wrap:wrap;margin-top:13px}
+.ladder{display:flex;flex-direction:column;gap:9px;border-left:1px solid var(--edge);padding-left:16px}
+.step{display:flex;align-items:center;gap:9px;font-size:12px;letter-spacing:.09em;color:var(--faint)}
+.step i{width:9px;height:9px;border-radius:50%;background:rgba(148,163,184,.3);flex:none}
+.step.on{color:var(--ink);font-weight:650}
+.step.on i{background:currentColor;box-shadow:0 0 0 4px rgba(255,255,255,.07)}
+.card.col{display:flex;flex-direction:column}
+.card.col table{flex:none}
+.prov{font-size:11.5px;line-height:1.65;color:var(--faint);border-top:1px dashed rgba(148,163,184,.16);
+  margin-top:auto;padding-top:11px}
+.prov b{color:var(--dim);font-weight:600}
+.pill{font-size:11.5px;letter-spacing:.05em;padding:5px 10px;border-radius:999px;
+  background:rgba(255,255,255,.05);border:1px solid var(--edge);color:var(--dim)}
+.pill b{color:var(--ink);font-weight:600}
+
+/* ---------- kpis ---------- */
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:14px}
+@media(max-width:900px){.kpis{grid-template-columns:repeat(2,1fr)}}
+.kpi{background:var(--card);border:1px solid var(--edge);border-radius:16px;padding:14px 16px}
+.kpi .v{font-size:26px;font-weight:650;margin-top:7px;letter-spacing:-.01em}
+.kpi .v small{font-size:12.5px;color:var(--dim);font-weight:500;letter-spacing:0}
+.kpi .m{font-size:11.5px;color:var(--faint);margin-top:4px}
+
+/* ---------- grid rows ---------- */
+.row{display:grid;grid-template-columns:1.25fr 1fr;gap:12px;margin-bottom:12px}
+.row.even{grid-template-columns:1fr 1fr}
+@media(max-width:900px){.row,.row.even{grid-template-columns:1fr}}
+canvas{width:100%;height:150px;display:block;border-radius:12px;margin-top:6px}
+.chartHead{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
+
+/* ---------- rain ---------- */
+.rainGrid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:10px}
+.rainGrid div{border:1px solid var(--edge);border-radius:12px;padding:10px 12px;background:rgba(255,255,255,.02)}
+.rainGrid .v{font-size:19px;font-weight:650;margin-top:4px}
+input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:6px;border-radius:99px;
+  background:linear-gradient(90deg,#22d3ee 0%,#a3e635 55%,#fbbf24 100%);outline:none;margin:14px 0 6px}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;height:20px;border-radius:50%;
+  background:#0b1426;border:3px solid #7ee7f7;cursor:pointer;box-shadow:0 2px 10px rgba(34,211,238,.4)}
+input[type=range]::-moz-range-thumb{width:16px;height:16px;border-radius:50%;background:#0b1426;
+  border:3px solid #7ee7f7;cursor:pointer}
+.btn{cursor:pointer;border:1px solid var(--edge);background:rgba(255,255,255,.05);color:var(--dim);
+  border-radius:999px;padding:6px 12px;font:inherit;font-size:11.5px;letter-spacing:.05em}
+.btn:hover{color:var(--ink);border-color:rgba(34,211,238,.5)}
+
+/* ---------- data table ---------- */
+table{width:100%;border-collapse:collapse;margin-top:8px}
+td{padding:7px 2px;border-bottom:1px dashed rgba(148,163,184,.14);font-size:13.5px;vertical-align:top}
+td:first-child{color:var(--dim)}
+td:last-child{text-align:right;font-variant-numeric:tabular-nums;font-weight:600}
+td:last-child small{color:var(--faint);font-weight:400}
+.mono{font-family:var(--mono);font-size:12.5px}
+
+/* ---------- calculations ---------- */
+.eq{font-family:var(--mono);font-size:12.3px;line-height:1.75;color:#c7d5ea;
+  border-left:2px solid rgba(34,211,238,.35);padding:2px 0 2px 11px;margin:9px 0}
+.eq .k{color:var(--cyan)}
+.eq .n{color:#fde68a}
+.eq .ok{color:var(--lime)}
+.eq .dim{color:var(--faint)}
+.eq .bad{color:var(--rose)}
+.eqName{font-size:10.5px;letter-spacing:.14em;color:var(--faint);text-transform:uppercase;margin-top:12px}
+
+/* ---------- stale ---------- */
+#stale{display:none;border-color:rgba(251,191,36,.4);background:rgba(251,191,36,.08);margin-bottom:12px}
+#stale b{color:var(--warn)}
+
+/* ---------- footer ---------- */
+.foot{display:flex;gap:16px;flex-wrap:wrap;justify-content:space-between;align-items:center;
+  margin-top:16px;font-size:12px;color:var(--faint)}
+.foot a{color:var(--cyan);text-decoration:none}
+.foot a:hover{text-decoration:underline}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="top">
+    <div class="brand">
+      <svg viewBox="0 0 48 48" aria-hidden="true">
+        <defs><linearGradient id="g1" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#7ee7f7"/><stop offset="1" stop-color="#a3e635"/></linearGradient></defs>
+        <path d="M4 38 L20 12 L30 28 L36 20 L44 38 Z" fill="none" stroke="url(#g1)" stroke-width="2.6"
+              stroke-linejoin="round"/>
+        <circle cx="20" cy="12" r="3" fill="#a3e635"/>
+        <path d="M31 9 a7 7 0 0 1 7 7" fill="none" stroke="#7ee7f7" stroke-width="2" opacity=".8"/>
+        <path d="M31 4 a12 12 0 0 1 12 12" fill="none" stroke="#7ee7f7" stroke-width="2" opacity=".45"/>
+      </svg>
+      <div><b>SLOPE-SENSE</b><i>LANDSLIDE EARLY WARNING</i></div>
+    </div>
+    <div class="spacer"></div>
+    <span class="chip">device <b>{{ device }}</b></span>
+    <span class="chip" id="srcc"><span class="dot"></span><b id="src">—</b></span>
+    <span class="chip live" id="livechip"><span class="dot" id="dot"></span><b id="ltxt">LIVE</b></span>
+  </div>
+
+  <div class="card" id="stale"><div class="hint" id="staletxt"></div></div>
+
+  <!-- HERO -->
+  <div class="card hero">
+    <div class="ring">
+      <svg width="210" height="210" viewBox="0 0 210 210">
+        <circle cx="105" cy="105" r="88" fill="none" stroke="rgba(148,163,184,.16)" stroke-width="13"/>
+        <circle id="arc" cx="105" cy="105" r="88" fill="none" stroke="#34d399" stroke-width="13"
+                stroke-linecap="round" stroke-dasharray="0 553"/>
+      </svg>
+      <div class="val num"><b id="fos">—</b><span>FACTOR OF SAFETY</span></div>
+    </div>
+    <div>
+      <div class="state" id="stateName">—</div>
+      <div class="stateSub" id="stateMsg">waiting for the first record…</div>
+      <div class="pills">
+        <span class="pill">velocity <b id="pvel">—</b></span>
+        <span class="pill">raw ToF <b id="ptof">—</b></span>
+        <span class="pill">rain 24 h <b id="prain">—</b></span>
+        <span class="pill">threshold <b id="pthr">—</b></span>
+      </div>
+    </div>
+    <div class="ladder" id="ladder">
+      <div class="step" data-s="0"><i></i>NORMAL</div>
+      <div class="step" data-s="1"><i></i>WATCH</div>
+      <div class="step" data-s="2"><i></i>WARNING</div>
+      <div class="step" data-s="3"><i></i>IMMINENT</div>
+    </div>
+  </div>
+
+  <!-- KPI -->
+  <div class="kpis">
+    <div class="kpi"><div class="lbl">Velocity</div><div class="v num" id="vel">—</div>
+      <div class="m" id="velm">least-squares slope</div></div>
+    <div class="kpi"><div class="lbl">Cumulative displacement</div><div class="v num" id="disp">—</div>
+      <div class="m" id="dispm">distance vs baseline</div></div>
+    <div class="kpi"><div class="lbl">Time to failure</div><div class="v num" id="eta">—</div>
+      <div class="m" id="etam">inverse-velocity extrapolation</div></div>
+    <div class="kpi"><div class="lbl">Radio link</div><div class="v num" id="rssi">—</div>
+      <div class="m" id="rssim">LoRa · SNR</div></div>
+  </div>
+
+  <!-- TREND + RAIN -->
+  <div class="row">
+    <div class="card">
+      <div class="chartHead">
+        <div class="lbl">Displacement trend</div>
+        <div class="hint" id="chartInfo">—</div>
+      </div>
+      <canvas id="spark" width="700" height="200"></canvas>
+    </div>
+
+    <div class="card">
+      <div class="chartHead">
+        <div class="lbl">Rain forecast · the trigger</div>
+        <span class="pill" id="rainBadge">—</span>
+      </div>
+      <div class="rainGrid">
+        <div><div class="lbl">Next 24 h</div><div class="v num" id="rain24">—</div></div>
+        <div><div class="lbl">Past 24 h</div><div class="v num" id="rainPast">—</div></div>
+        <div><div class="lbl">Alarm at</div><div class="v num" id="rainThr">—</div></div>
+      </div>
+      <input id="rainSlider" type="range" min="0" max="150" step="1" value="0" aria-label="simulated rainfall">
+      <div class="chartHead">
+        <div class="hint" id="rainNote">—</div>
+        <button class="btn" id="rainLive">use live API</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- RAW DATA + CALCULATIONS -->
+  <div class="row even">
+    <div class="card col">
+      <div class="chartHead">
+        <div class="lbl">Raw sensor data</div>
+        <div class="hint">as received, no rounding up</div>
+      </div>
+      <table>
+        <tr><td>ToF channel A <small>(crack)</small></td><td id="r-distA">—</td></tr>
+        <tr><td>ToF channel B <small>(second sensor)</small></td><td id="r-distB">—</td></tr>
+        <tr><td>Baseline A <small>(start-up reference)</small></td><td id="r-base">—</td></tr>
+        <tr><td>Soil moisture — crest</td><td id="r-soilA">—</td></tr>
+        <tr><td>Soil moisture — base</td><td id="r-soilB">—</td></tr>
+        <tr><td>Crest − base spread</td><td id="r-spread">—</td></tr>
+        <tr><td>IMU tilt <small>(MPU-6050)</small></td><td id="r-tilt">—</td></tr>
+        <tr><td>RSSI / SNR</td><td id="r-radio">—</td></tr>
+        <tr><td>Sensor faults <small>A / B / IMU</small></td><td id="r-fault">—</td></tr>
+        <tr><td>Node uptime</td><td id="r-up">—</td></tr>
+        <tr><td>Packets received</td><td id="r-cnt">—</td></tr>
+        <tr><td>State from firmware</td><td id="r-state">—</td></tr>
+        <tr><td>Source · record age</td><td id="r-src">—</td></tr>
+      </table>
+      <div class="prov">
+        <b>Where these come from.</b> Distances are the sensor's own ranging in mm — never smoothed
+        before display. Moisture is ADC mapped against <span class="mono">DRY 3200 / WET 1250</span>.
+        Velocity and displacement are computed on the ESP32 every 5 s and sent as numbers; the web
+        layer stores and draws them, it does not recalculate the state.
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="chartHead">
+        <div class="lbl">How every number is calculated</div>
+        <div class="hint">worked, with the actual readings</div>
+      </div>
+      <div id="calcs">
+        <div class="hint">waiting for a record…</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="foot">
+    <span>packets <b id="cnt">—</b> · updated <b id="age">—</b></span>
+    <span><a href="/api/latest">/api/latest</a> · <a href="/api/weather">/api/weather</a> · <a href="/health">/health</a></span>
+    <span>state is computed on the slope · copied here, never recomputed</span>
+  </div>
+</div>
+
+<script>
+var CLR=['#34d399','#fbbf24','#fb923c','#fb7185'];
+var NAM=['NORMAL','WATCH','WARNING','IMMINENT'];
+var MSG=[
+ 'No failure trend — creep and moisture are inside the safe band.',
+ 'Movement or moisture is drifting: watch the rate, not the level.',
+ 'A threshold has been crossed — prepare, and check the slope on site.',
+ 'Failure indicated — evacuate and do not approach the slope.'
+];
+var hist=[],MAXH=70,lastOk=0,lastSample=null;
+function $(i){return document.getElementById(i)}
+function fx(v,d){return (v==null||isNaN(v))?'—':Number(v).toFixed(d)}
+function dash(){return '—'}
+
+/* ---------------- chart ---------------- */
+function sizeCanvas(){
+ var c=$('spark'),w=c.clientWidth||700,dpr=Math.min(2,window.devicePixelRatio||1);
+ c.width=Math.round(w*dpr);c.height=Math.round(200*dpr*0.75);
+}
+function draw(){
+ var c=$('spark'),x=c.getContext('2d'),W=c.width,H=c.height;
+ x.clearRect(0,0,W,H);
+ if(!hist.length)return;
+ var mn=Math.min.apply(null,hist),mx=Math.max.apply(null,hist);
+ if(mx-mn<0.5){var m0=(mx+mn)/2;mn=m0-0.5;mx=m0+0.5}
+ var pad=(mx-mn)*0.35+0.25;mn-=pad;mx+=pad;
+ var n=hist.length,px=function(i){return n<2?W-6:3+i*(W-6)/(n-1)},
+     py=function(v){return H-10-((v-mn)/(mx-mn))*(H-20)};
+ /* grid + value labels */
+ x.strokeStyle='rgba(148,163,184,.14)';x.lineWidth=1;
+ x.fillStyle='rgba(142,160,187,.85)';x.font=Math.round(H*0.055)+'px ui-monospace,monospace';
+ for(var g=0;g<4;g++){
+   var y=16+g*(H-34)/3;x.beginPath();x.moveTo(0,y);x.lineTo(W,y);x.stroke();
+   var val=mx-(mx-mn)*g/3;
+   x.fillText(val.toFixed(1)+' mm',6,(g===0?y+15:y-6))}
+ var grd=x.createLinearGradient(0,0,0,H);
+ grd.addColorStop(0,'rgba(34,211,238,.35)');grd.addColorStop(1,'rgba(34,211,238,0)');
+ x.beginPath();x.moveTo(px(0),H);
+ for(var i=0;i<n;i++)x.lineTo(px(i),py(hist[i]));
+ x.lineTo(px(n-1),H);x.closePath();x.fillStyle=grd;x.fill();
+ x.beginPath();
+ for(i=0;i<n;i++){var X=px(i),Y=py(hist[i]);i?x.lineTo(X,Y):x.moveTo(X,Y)}
+ x.strokeStyle='#22d3ee';x.lineWidth=2.6;x.lineJoin='round';x.stroke();
+ x.beginPath();x.arc(px(n-1),py(hist[n-1]),5,0,7);x.fillStyle='#a3e635';x.fill();
+}
+
+/* ---------------- calculations panel ---------------- */
+function calcHTML(d){
+ var c=d._calc||{},out='',k=function(s){return '<span class="k">'+s+'</span>'};
+ if(c.disp){
+  out+='<div class="eqName">displacement</div><div class="eq">'
+     + 'baseline − distance &nbsp;=&nbsp; <span class="n">'+fx(c.disp.baseline,1)+'</span> − <span class="n">'+fx(c.disp.dist,1)+'</span>'
+     + ' &nbsp;=&nbsp; <span class="ok">'+fx(c.disp.value,2)+' mm</span></div>';
+ }
+ if(c.vel){
+  out+='<div class="eqName">velocity</div><div class="eq">'
+     + 'least-squares slope over the last '+c.vel.n+' samples &nbsp;=&nbsp; <span class="ok">'
+     + fx(c.vel.value,2)+' mm/h</span><br><span class="dim">reported with the inverse-velocity r² below — a trend, not a burst</span></div>';
+ }
+ if(c.fos){
+  var f=c.fos, agree=(f.agree===true)?'<span class="ok">✓ matches firmware '+fx(f.firmware,2)+'</span>'
+        :(f.agree===false?'<span class="bad">≠ firmware '+fx(f.firmware,2)+'</span>':'<span class="dim">firmware value not published</span>');
+  out+='<div class="eqName">factor of safety · infinite slope</div><div class="eq">'
+     + 'FoS = [ c′ + ('+k('γ')+' − m·'+k('γw')+')·D·cos²β·tanφ′ ] / [ '+k('γ')+'·D·cosβ·sinβ ]<br>'
+     + '&nbsp;&nbsp;m&nbsp;=&nbsp;θ/θsat&nbsp;=&nbsp;'+fx(f.theta,1)+'/42&nbsp;=&nbsp;<span class="n">'+fx(f.m,3)+'</span><br>'
+     + '&nbsp;&nbsp;num&nbsp;=&nbsp;4000 + (18000 − 0.667·9810)·1.2·cos²28°·tan30° = <span class="n">'+fx(f.num,1)+'</span><br>'
+     + '&nbsp;&nbsp;den&nbsp;=&nbsp;18000·1.2·cos28°·sin28° = <span class="n">'+fx(f.den,1)+'</span><br>'
+     + '&nbsp;&nbsp;FoS&nbsp;=&nbsp;'+fx(f.num,1)+' / '+fx(f.den,1)+' = <span class="ok">'+fx(f.fos,3)+'</span> &nbsp; '+agree+'</div>';
+ }
+ if(c.theta){
+  out+='<div class="eqName">crest − base soil</div><div class="eq">'
+     + 'crest <span class="n">'+fx(c.theta.crest,2)+' %</span> · base <span class="n">'+fx(c.theta.base,2)+' %</span>'
+     + ' → mean θ = <span class="n">'+fx(c.theta.mean,2)+' %</span>, spread = <span class="ok">'+fx(c.theta.spread,2)+' %</span>'
+     + '<br><span class="dim">the spread is model input #2; it is why two probes are used</span></div>';
+ }
+ if(c.rain){
+  var r=c.rain;
+  out+='<div class="eqName">rain threshold · moisture-scaled</div><div class="eq">'
+     + 'thr = 103 mm × (1 − 0.6·(base − 15)/30)<br>'
+     + '&nbsp;&nbsp;&nbsp;&nbsp;= 103 × (1 − 0.6·('+(r.moisture==null?'—':fx(r.moisture,1))+' − 15)/30)'
+     + ' = <span class="ok">'+fx(r.thr_eff,1)+' mm</span><br>'
+     + '&nbsp;&nbsp;next 24 h = <span class="n">'+fx(r.next24,1)+' mm</span>'
+     + (r.simulated?' <span class="dim">(simulated)</span>':' <span class="dim">(live forecast)</span>')+'</div>';
+ }
+ if(d.stateRaw!=null){
+  var rainSt=(d._stateRain!=null?d._stateRain:0);
+  out+='<div class="eqName">state</div><div class="eq">'
+     + 'reported = max( firmware <span class="n">'+NAM[d.stateRaw]+'</span>, rain <span class="n">'+NAM[rainSt]+'</span> )'
+     + ' &nbsp;=&nbsp; <span class="ok">'+NAM[Math.max(d.stateRaw,rainSt)]+'</span>'
+     + '<br><span class="dim">rain may raise the state, never lower it</span></div>';
+ }
+ return out||'<div class="hint">no calculation inputs in this record — connect the slope node or publish distance and soil to the cloud.</div>';
+}
+
+/* ---------------- render ---------------- */
+function render(d){
+ var st=(d.state==null?0:d.state|0);
+ var col=CLR[st]||CLR[0];
+ $('stateName').textContent=NAM[st]||'—';
+ $('stateName').style.color=col;
+ $('stateMsg').textContent=d._stale?'This is the last valid record. The live feed is not reachable.'
+   :(MSG[st]||'—');
+ var steps=document.querySelectorAll('#ladder .step');
+ for(var si=0;si<steps.length;si++){
+   steps[si].classList.toggle('on',si===st);
+   steps[si].style.color=(si===st)?col:'';
+ }
+ $('fos').textContent=fx(d.fos,2);
+ $('fos').style.color=col;
+ var frac=(d.fos==null)?0:Math.max(0,Math.min(1,(d.fos-0.8)/1.2));
+ $('arc').setAttribute('stroke-dasharray',(frac*553).toFixed(1)+' 553');
+ $('arc').setAttribute('stroke',col);
+
+ $('vel').innerHTML=fx(d.vel,2)+' <small>mm/h</small>';
+ $('disp').innerHTML=fx(d.disp,1)+' <small>mm</small>';
+ var eta=(d.eta==null||d.eta<0)?'stable':fx(d.eta,1)+' <small>h</small>';
+ $('eta').innerHTML=(d.eta!=null&&d.eta<0)?'stable':eta;
+ $('etam').textContent=(d.eta!=null&&d.eta<0)?'no failure trend (inverse velocity flat)':'inverse-velocity extrapolation';
+ $('rssi').innerHTML=(d.rssi==null?'—':fx(d.rssi,0)+' <small>dBm</small>');
+ $('rssim').textContent='LoRa 433 MHz'+(d.snr!=null?' · SNR '+fx(d.snr,1)+' dB':'');
+
+ $('pvel').textContent=fx(d.vel,2)+' mm/h';
+ $('ptof').textContent=(d._distA==null?'—':fx(d._distA,1)+' mm');
+
+ /* raw table */
+ $('r-distA').innerHTML=d._distA==null?'— <small>not in cloud telemetry</small>':fx(d._distA,1)+' <small>mm</small>';
+ $('r-distB').innerHTML=d._distB==null?'— <small>not in cloud telemetry</small>':fx(d._distB,1)+' <small>mm</small>';
+ $('r-base').innerHTML=(d._calc&&d._calc.disp)?fx(d._calc.disp.baseline,1)+' <small>mm</small>':'—';
+ $('r-soilA').innerHTML=d._soilA==null?'— <small>add SLOPE_URL</small>':fx(d._soilA,2)+' <small>%</small>';
+ $('r-soilB').innerHTML=d._soilB==null?'— <small>add SLOPE_URL</small>':fx(d._soilB,2)+' <small>%</small>';
+ $('r-spread').innerHTML=(d._calc&&d._calc.theta)?fx(d._calc.theta.spread,2)+' <small>%</small>':'—';
+ $('r-tilt').innerHTML=d._tilt==null?'— <small>not fitted (ENABLE_IMU 0)</small>':fx(d._tilt,2)+' <small>deg</small>';
+ $('r-fault').innerHTML=(d._faultA==null&&d._faultB==null)?'— <small>not published</small>'
+   :((d._faultA|0)+' / '+(d._faultB|0)+' / '+(d._faultIMU|0));
+ $('r-up').innerHTML=(d._uptime==null)?'—':(function(u){
+   u=Math.round(u);var hh=Math.floor(u/3600),mm=Math.floor(u%3600/60),ss=u%60;
+   return (hh?hh+' h ':'')+(hh||mm?mm+' m ':'')+ss+' s'}(d._uptime));
+ $('r-radio').innerHTML=((d.rssi==null?'—':fx(d.rssi,0)+' dBm')+' / '+(d.snr==null?'—':fx(d.snr,1)+' dB'));
+ $('r-cnt').innerHTML=(d.count==null?'— <small>not published by LAN node</small>':d.count);
+ $('r-state').innerHTML=NAM[d.stateRaw!=null?d.stateRaw:st]+' <small>(model '+((d._model==null)?'—':d._model)+')</small>';
+ $('r-src').innerHTML=(d._source||'—')+' · <small>'+(d._ip||d._slopeIp||'—')+'</small>';
+
+ /* rain card */
+ if(d._rain){
+  var r=d._rain;
+  $('rain24').textContent=fx(r.next24,1)+' mm';
+  $('rainPast').textContent=fx(r.past24,1)+' mm';
+  var thrEff=(r.thr_eff_mm!=null)?r.thr_eff_mm:r.thr_mm_24h;
+  $('rainThr').textContent=fx(thrEff,0)+' mm';
+  $('rainThr').title='Caine 24 h threshold '+fx(r.thr_mm_24h,0)+' mm, moisture-scaled to '+fx(thrEff,0)+' mm';
+  var b=$('rainBadge');
+  b.textContent=r.simulated?'SIMULATED':'LIVE API';
+  b.style.color=r.simulated?'#fbbf24':'#34d399';
+  b.style.borderColor=r.simulated?'rgba(251,191,36,.45)':'rgba(52,211,153,.45)';
+  if(r.simulated&&document.activeElement!==$('rainSlider')){$('rainSlider').value=Math.round(r.next24)}
+  $('rainNote').textContent=r.simulated
+    ?'Scripted for the indoor demo — not a measurement.'
+    :'Open-Meteo forecast for '+r.site+', cached 10 min.';
+  $('prain').textContent=fx(r.past24+r.next24,1)+' mm';
+  $('pthr').textContent=fx(thrEff,0)+' mm';
+ }
+
+ /* source + live pill */
+ if(d._source==='cloud'){$('src').textContent='ThingsBoard cloud';}
+ else if(d._source==='lan'){$('src').textContent='Edge gateway (LAN)';}
+ else{$('src').textContent='offline';}
+ $('dot').className='dot'+(d._stale?' stale':'');
+ $('ltxt').textContent=d._stale?'STALE':'LIVE';
+ if(d._stale){
+  $('stale').style.display='block';
+  $('staletxt').innerHTML='<b>Showing the last valid record</b> — '+Math.round(d._age_s||0)
+    +' s old. The live feed is not reachable right now'+(d._errors?(' ('+d._errors.join('; ')+')'):'')+'.';
+ }else{
+  $('stale').style.display='none';
+ }
+
+ $('calcs').innerHTML=calcHTML(d);
+
+ if(d.disp!=null&&!isNaN(d.disp)){hist.push(Number(d.disp));if(hist.length>MAXH)hist.shift();draw()}
+ if(hist.length){
+  $('chartInfo').textContent=hist.length+' samples · '+fx(Math.min.apply(null,hist),1)+' – '
+    +fx(Math.max.apply(null,hist),1)+' mm';
+ }
+ $('cnt').textContent=(d.count==null?hist.length:d.count);
+ $('age').textContent=d._stale?(Math.round(d._age_s||0)+' s old'):'now';
+ if(!d._stale&&d.fos!=null){lastOk=Date.now();
+  try{localStorage.setItem('ss_last',JSON.stringify({t:Date.now(),d:d}))}catch(e){}}
+}
+
+/* ---------------- polling ---------------- */
+function tick(){
+ fetch('/api/latest?t='+Date.now(),{cache:'no-store'})
+  .then(function(r){return r.json()})
+  .then(function(d){if(d&&d.fos!=null)lastSample=d;render(d)})
+  .catch(function(){
+   var c=null;try{c=JSON.parse(localStorage.getItem('ss_last')||'null')}catch(e){}
+   if(c&&c.d){
+    var o={};for(var k in c.d)o[k]=c.d[k];
+    o._stale=true;o._age_s=(Date.now()-c.t)/1000;render(o);
+   }else if(Date.now()-lastOk>8000){
+    $('dot').className='dot off';$('ltxt').textContent='NO LINK';
+   }
+  });
+}
+
+/* ---------------- demo control ---------------- */
+(function(){
+ var sl=$('rainSlider'),tmr=null;
+ function send(v){fetch('/api/scenario?sim='+encodeURIComponent(v)).then(function(){tick()}).catch(function(){})}
+ sl.addEventListener('input',function(){
+  $('rainBadge').textContent='SIMULATED';$('rainBadge').style.color='#fbbf24';
+  clearTimeout(tmr);tmr=setTimeout(function(){send(sl.value)},180);
+ });
+ $('rainLive').addEventListener('click',function(){send('live')});
+})();
+
+sizeCanvas();draw();
+window.addEventListener('resize',function(){sizeCanvas();draw()});
+tick();setInterval(tick,3000);
+</script>
+</body>
+</html>"""
+
+if os.path.exists(_TPL):
+    INDEX_HTML = open(_TPL, encoding="utf-8").read()
+else:
+    INDEX_HTML = _EMBEDDED_HTML
 
 app = Flask(__name__)
 _cache = {"data": None, "at": 0.0, "source": None}
+
+# How old a *measurement* may be before the page stops calling it live.
+# ThingsBoard keeps serving the last stored value after a device goes offline,
+# so the fetch succeeds while the data is frozen. Without this the dashboard
+# would show an unplugged board's final reading as LIVE.
+FRESH_S = float(os.environ.get("FRESH_S", "45"))
+
+
+def sample_age_s(d):
+    """Age of the measurement in seconds, from the device timestamp (ms)."""
+    ts = d.get("_ts")
+    if ts is None:
+        return None
+    try:
+        return time.time() - float(ts) / 1000.0
+    except (TypeError, ValueError):
+        return None
 _lock = threading.Lock()
 
 # ---------------------------------------------------------------- ThingsBoard
@@ -131,6 +679,11 @@ def latest_lan():
         "snr": None, "count": None,
         "_ip": d.get("ip"), "_uptime": d.get("uptime"),
         "_distA": d.get("distA"), "_model": d.get("model"),
+        # crest/base probes: the base one couples rain to how wet the slope is
+        "_soilA": d.get("soilA"), "_soilB": d.get("soilB"),
+        "_distB": d.get("distB"), "_r2": d.get("r2"), "_tilt": d.get("tilt"),
+        "_faultA": d.get("faultA"), "_faultB": d.get("faultB"),
+        "_faultIMU": d.get("faultIMU"), "_uptime": d.get("uptime"),
     }
 
 # -------------------------------------------------------------------- select
@@ -147,6 +700,11 @@ def fetch_latest():
             try:
                 d = fn()
                 d["_source"] = name
+                if name == "cloud":
+                    age = sample_age_s(d)
+                    if age is not None and age > FRESH_S:
+                        d["_stale"] = True
+                        d["_age_s"] = round(age, 1)
                 _cache.update(data=d, at=time.time(), source=name)
                 return d, False
             except Exception as e:
@@ -171,30 +729,190 @@ def fetch_latest():
                     "_source": "none"}, True
         return {"_errors": errors, "_source": "none"}, True
 
+_slope_cache = {"data": None, "at": 0.0}
+
+
+def slope_extras(timeout=2.0):
+    """Soil A/B and raw distance straight from the slope node, over the LAN."""
+    if not SLOPE_URL:
+        return None
+    now = time.time()
+    cached = _slope_cache["data"]
+    if cached and (now - _slope_cache["at"]) < 3.0:
+        return cached
+    try:
+        req = urllib.request.Request(SLOPE_URL + "/json",
+                                     headers={"Cache-Control": "no-store"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            j = json.loads(r.read().decode())
+    except Exception:
+        return cached           # stale extras beat no extras
+    d = {"_soilA": j.get("soilA"), "_soilB": j.get("soilB"),
+         "_distA": j.get("distA"), "_slopeIp": j.get("ip"),
+         "_slopeAt": round(time.time(), 1)}
+    _slope_cache.update(data=d, at=time.time())
+    return d
+
+
+# ---- physics constants: MUST match node_single.ino lines 595-599 ----------
+FOS_PARAMS = {"c": 4000.0, "phi_deg": 30.0, "beta_deg": 28.0, "D": 1.2,
+              "gamma": 18000.0, "gamma_w": 9810.0, "theta_sat": 42.0}
+for _k, _env in (("c", "FOS_C"), ("phi_deg", "FOS_PHI"), ("beta_deg", "FOS_BETA"), ("D", "FOS_D")):
+    if os.environ.get(_env):
+        FOS_PARAMS[_k] = float(os.environ[_env])
+
+
+def fos_calc(theta, c=None, phi=None, beta=None):
+    """Infinite-slope factor of safety, recomputed here so the page can show it."""
+    import math
+    c = FOS_PARAMS["c"] if c is None else c
+    phi = FOS_PARAMS["phi_deg"] if phi is None else phi
+    beta = FOS_PARAMS["beta_deg"] if beta is None else beta
+    D, g, gw, sat = FOS_PARAMS["D"], FOS_PARAMS["gamma"], FOS_PARAMS["gamma_w"], FOS_PARAMS["theta_sat"]
+    b, p = math.radians(beta), math.radians(phi)
+    m = max(0.0, min(1.0, float(theta) / sat))
+    num = c + (g - m * gw) * D * math.cos(b) ** 2 * math.tan(p)
+    den = g * D * math.cos(b) * math.sin(b)
+    return {"theta": round(float(theta), 2), "m": round(m, 3),
+            "num": round(num, 1), "den": round(den, 1), "fos": round(num / den, 3)}
+
+
+def attach_calc(d):
+    """Everything the page needs to *show* the arithmetic, not just the answer."""
+    calc = {}
+    dist_a, disp = d.get("_distA"), d.get("disp")
+    if isinstance(dist_a, (int, float)) and isinstance(disp, (int, float)):
+        calc["disp"] = {"baseline": round(dist_a + disp, 1), "dist": round(dist_a, 1),
+                        "value": round(disp, 2)}
+    if isinstance(d.get("vel"), (int, float)):
+        calc["vel"] = {"value": round(d["vel"], 2), "n": 12}
+    sa, sb = d.get("_soilA"), d.get("_soilB")
+    if isinstance(sa, (int, float)) and isinstance(sb, (int, float)):
+        theta = (sa + sb) / 2.0
+        f = fos_calc(theta)
+        fw = d.get("fos")
+        if isinstance(fw, (int, float)):
+            f["firmware"] = round(float(fw), 3)
+            f["agree"] = abs(float(fw) - f["fos"]) <= 0.03
+        calc["fos"] = f
+        calc["theta"] = {"crest": round(float(sa), 2), "base": round(float(sb), 2),
+                         "mean": round(theta, 2), "spread": round(abs(sa - sb), 2)}
+    r = d.get("_rain") or {}
+    if r:
+        calc["rain"] = {"thr_dry": r.get("thr_mm_24h"), "moisture": r.get("moisture_pct"),
+                        "thr_eff": r.get("thr_eff_mm"), "next24": r.get("next24"),
+                        "past24": r.get("past24"), "simulated": r.get("simulated")}
+    if calc:
+        d["_calc"] = calc
+    return d
+
+
+def attach_rain(d):
+    """Add the trigger (rain) to a sample and the state it implies.
+
+    Safety asymmetry: rain can RAISE the reported state and never lower it.
+    `state` stays exactly what the firmware decided - it is copied, never
+    recomputed - and `_stateRain` is the rain-adjusted view shown beside it.
+    """
+    if weather_mod is None:
+        return d
+    try:
+        rain = weather_mod.current(RAIN_LAT, RAIN_LON)
+    except Exception as e:
+        d["_rainError"] = "%s: %s" % (type(e).__name__, e)
+        return d
+    # base-probe saturation lowers the rain needed (a wet slope fails sooner)
+    moist = None
+    for k in ("_soilB", "_soilBase", "soilB"):
+        if isinstance(d.get(k), (int, float)):
+            moist = float(d[k]); break
+    rain["moisture_pct"] = moist
+    try:
+        rain["thr_eff_mm"] = round(weather_mod.effective_threshold(rain, moist), 1)
+    except Exception:
+        pass
+    rs = weather_mod.rain_state(rain, moist)
+    fw = d.get("state")
+    try:
+        fw = int(fw)
+    except (TypeError, ValueError):
+        fw = 0
+    d["stateRaw"] = fw
+    d["_stateRain"] = max(fw, rs)
+    d["_rain"] = rain
+    return d
+
+
 # -------------------------------------------------------------------- routes
 @app.route("/")
 def index():
-    return render_template("index.html", device=TB_DEVICE)
+    # the only piece of template logic: the device name in the header
+    return Response(INDEX_HTML.replace("{{ device }}", TB_DEVICE), mimetype="text/html")
 
 
 @app.route("/api/latest")
 def api_latest():
     d, stale = fetch_latest()
     d["_stale"] = stale
+    ex = slope_extras()
+    if ex:
+        for k, v in ex.items():
+            if d.get(k) is None:
+                d[k] = v
+    d = attach_rain(d)
+    d = attach_calc(d)
     if "_age_s" not in d and "_source" in d and d.get("_source") in ("cloud", "lan"):
         d["_age_s"] = round(time.time() - _cache["at"], 1) if _cache["at"] else 0
     return jsonify(d)
 
 
+@app.route("/api/weather")
+def api_weather():
+    if weather_mod is None:
+        return jsonify({"error": "rain module not available"}), 503
+    r = weather_mod.current(RAIN_LAT, RAIN_LON)
+    return jsonify(r)
+
+
+@app.route("/api/scenario", methods=["GET", "POST"])
+def api_scenario():
+    """Demo control: set the scripted rainfall (mm / next 24 h), or clear it.
+
+    GET  /api/scenario?sim=40     -> set 40 mm
+    GET  /api/scenario?sim=live   -> back to the live forecast
+    POST /api/scenario  {"sim": 40}
+    """
+    if weather_mod is None:
+        return jsonify({"error": "rain module not available"}), 503
+    mm = None
+    if request.is_json:
+        mm = (request.get_json(silent=True) or {}).get("sim")
+    if mm is None:
+        mm = request.args.get("sim")
+    if mm in (None, "", "live"):
+        weather_mod.set_sim(None)
+    else:
+        try:
+            mm = max(0.0, min(300.0, float(mm)))
+        except (TypeError, ValueError):
+            return jsonify({"error": "sim must be a number or 'live'"}), 400
+        weather_mod.set_sim(mm)
+    r = weather_mod.current(RAIN_LAT, RAIN_LON)
+    r["rainState"] = weather_mod.rain_state(r)
+    return jsonify(r)
+
+
 @app.route("/health")
 def health():
-    ok = _cache["data"] is not None and (time.time() - _cache["at"]) < 30
+    ok = (_cache["data"] is not None
+          and (time.time() - _cache["at"]) < 30
+          and not _cache["data"].get("_stale"))
     return jsonify({
         "ok": bool(ok),
         "source": _cache["source"],
         "cache_age_s": round(time.time() - _cache["at"], 1) if _cache["at"] else None,
         "config": {"gateway": bool(GATEWAY_URL), "cloud": bool(TB_USER and TB_PASS),
-                   "device": TB_DEVICE, "tb_host": TB_HOST},
+                   "slope_node": bool(SLOPE_URL), "device": TB_DEVICE, "tb_host": TB_HOST},
     })
 
 
