@@ -93,7 +93,7 @@ def _fetch_open_meteo(lat, lon, timeout=8):
         "simulated": False,
         "lat": raw.get("latitude", lat),
         "lon": raw.get("longitude", lon),
-        "site": "Bhatkal (demo site)",
+        "site": "Bhatkal, Uttara Kannada",
     }
 
 
@@ -106,7 +106,7 @@ def _simulated(sim_mm):
         "source": "slider",
         "simulated": True,
         "lat": LAT, "lon": LON,
-        "site": "Bhatkal (simulated)",
+        "site": "Bhatkal, Uttara Kannada",
     }
 
 
