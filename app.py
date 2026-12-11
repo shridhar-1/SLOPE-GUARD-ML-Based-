@@ -531,15 +531,13 @@ function render(d){
    :fx(d._distA,1)+' <small>mm</small>');
  var base=(d._calc&&d._calc.disp)?d._calc.disp.baseline:null;
  $('distSub').textContent=(d._distA==null)
-   ? 'raw range from the VL53L0X on the crack — needs SLOPE_URL or the edge gateway'
+   ? 'raw range from the VL53L0X on the crack — the gateway must publish distA in its telemetry'
    : 'baseline '+fx(base,1)+' mm  ·  '+(dispV==null?'—':((dispV>=0?'+':'')+fx(dispV,2)))+' mm since baseline';
 
- $('soilCrest').innerHTML=(d._soilA==null?'— <small>no SLOPE_URL</small>':fx(d._soilA,2)+' <small>%</small>');
- $('soilBase').innerHTML=(d._soilB==null?'— <small>no SLOPE_URL</small>':fx(d._soilB,2)+' <small>%</small>');
+ $('soilCrest').innerHTML=(d._soilA==null?'— <small>not in telemetry</small>':fx(d._soilA,2)+' <small>%</small>');
+ $('soilBase').innerHTML=(d._soilB==null?'— <small>not in telemetry</small>':fx(d._soilB,2)+' <small>%</small>');
  $('soilSub').textContent=((d._soilA==null||d._soilB==null))
-   ? (d._source==='cloud'
-       ? 'not published by the node yet — the cloud needs soilA / soilB in the telemetry (11 Dec firmware)'
-       : 'the probes are on node 1 — start with SLOPE_URL=http://<node-1-ip> to read them here')
+   ? 'the probes sit on node 1 — the record published must carry soilA / soilB (11 Dec firmware or later)'
    : 'spread '+fx(Math.abs(d._soilA-d._soilB),2)+' %  ·  mean '+fx((d._soilA+d._soilB)/2,2)+' %';
 
  $('disp').innerHTML=fx(dispV,2)+' <small>mm</small>';
@@ -950,8 +948,17 @@ def index():
 
 @app.route("/api/latest")
 def api_latest():
-    d, stale = fetch_latest()
-    d["_stale"] = stale
+    d, fallback = fetch_latest()
+    # Two different kinds of "not live", and both must reach the page:
+    #   fallback - this answer came from our own cache because every source failed
+    #   age      - the source answered, but the device timestamp is older than FRESH_S
+    # ThingsBoard happily keeps serving a frozen record forever, so the age check is
+    # the only thing that stops an unplugged board's last reading looking LIVE.
+    age = sample_age_s(d)
+    aged = age is not None and age > FRESH_S
+    if age is not None and (aged or d.get("_age_s") is None):
+        d["_age_s"] = round(age, 1)
+    d["_stale"] = bool(fallback or aged or d.get("_stale"))
     ex = slope_extras()
     if ex:
         # the slope node owns the sensors: its raw values win over a receiver's copy
@@ -960,8 +967,9 @@ def api_latest():
                 d[k] = v
     d = attach_rain(d)
     d = attach_calc(d)
-    if "_age_s" not in d and "_source" in d and d.get("_source") in ("cloud", "lan"):
+    if d.get("_stale") and "_age_s" not in d:
         d["_age_s"] = round(time.time() - _cache["at"], 1) if _cache["at"] else 0
+    d["_fresh_s"] = FRESH_S
     return jsonify(d)
 
 
