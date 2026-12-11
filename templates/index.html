@@ -452,15 +452,13 @@ function render(d){
    :fx(d._distA,1)+' <small>mm</small>');
  var base=(d._calc&&d._calc.disp)?d._calc.disp.baseline:null;
  $('distSub').textContent=(d._distA==null)
-   ? 'raw range from the VL53L0X on the crack — needs SLOPE_URL or the edge gateway'
+   ? 'raw range from the VL53L0X on the crack — the gateway must publish distA in its telemetry'
    : 'baseline '+fx(base,1)+' mm  ·  '+(dispV==null?'—':((dispV>=0?'+':'')+fx(dispV,2)))+' mm since baseline';
 
- $('soilCrest').innerHTML=(d._soilA==null?'— <small>no SLOPE_URL</small>':fx(d._soilA,2)+' <small>%</small>');
- $('soilBase').innerHTML=(d._soilB==null?'— <small>no SLOPE_URL</small>':fx(d._soilB,2)+' <small>%</small>');
+ $('soilCrest').innerHTML=(d._soilA==null?'— <small>not in telemetry</small>':fx(d._soilA,2)+' <small>%</small>');
+ $('soilBase').innerHTML=(d._soilB==null?'— <small>not in telemetry</small>':fx(d._soilB,2)+' <small>%</small>');
  $('soilSub').textContent=((d._soilA==null||d._soilB==null))
-   ? (d._source==='cloud'
-       ? 'not published by the node yet — the cloud needs soilA / soilB in the telemetry (11 Dec firmware)'
-       : 'the probes are on node 1 — start with SLOPE_URL=http://<node-1-ip> to read them here')
+   ? 'the probes sit on node 1 — the record published must carry soilA / soilB (11 Dec firmware or later)'
    : 'spread '+fx(Math.abs(d._soilA-d._soilB),2)+' %  ·  mean '+fx((d._soilA+d._soilB)/2,2)+' %';
 
  $('disp').innerHTML=fx(dispV,2)+' <small>mm</small>';
@@ -581,5 +579,5 @@ sizeCanvas();draw();
 window.addEventListener('resize',function(){sizeCanvas();draw()});
 tick();setInterval(tick,3000);
 </script>
-<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a6854e36bb4fc6ab',t:'MTc5NzAwMDY2Ng=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a6854e36bb4fc6ab',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a685625088707637',t:'MTc5NzAwMTQ5MA=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a685625088707637',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
 </html>
