@@ -72,6 +72,7 @@ def _fetch_open_meteo(lat, lon, timeout=8):
 
     now = time.time()
     past = nxt = next6 = peak = 0.0
+    series = []                       # the next 24 hourly values, in order
     for ts, p in zip(times, prec):
         p = float(p or 0.0)
         t = _iso_epoch(ts, off)
@@ -80,11 +81,13 @@ def _fetch_open_meteo(lat, lon, timeout=8):
             past += p
         elif 0 <= dt < 24 * 3600:
             nxt += p
+            series.append({"t": ts[-5:], "mm": round(p, 1)})   # "HH:MM"
         if 0 <= dt < 6 * 3600:
             next6 += p
         if 0 <= dt < 24 * 3600 and p > peak:
             peak = p
     return {
+        "series": series[:24],
         "past24": round(past, 1),
         "next24": round(nxt, 1),
         "next6": round(next6, 1),
@@ -101,6 +104,10 @@ def _simulated(sim_mm):
     return {
         "past24": 0.0,                 # an indoor rig has no rain history
         "next24": round(float(sim_mm), 1),
+        # a scripted value has no hourly shape: spread it evenly so the bar
+        # chart still shows what a 24 h accumulation looks like
+        "series": [{"t": "+%02d h" % k, "mm": round(float(sim_mm) / 24.0, 1)}
+                   for k in range(1, 25)],
         "next6": round(float(sim_mm) * 0.4, 1),
         "peak_hourly": round(float(sim_mm) / 12.0, 1),
         "source": "slider",
