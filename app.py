@@ -71,6 +71,18 @@ SLOPE_URL = os.environ.get("SLOPE_URL", "").rstrip("/")
 RAIN_LAT = float(os.environ.get("RAIN_LAT", "14.0100"))   # Bhatkal
 RAIN_LON = float(os.environ.get("RAIN_LON", "74.4900"))
 
+# --- alert mail ---------------------------------------------------------
+# Gmail needs an APP PASSWORD (16 chars, no spaces), not the account password:
+#   myaccount.google.com -> Security -> 2-Step Verification -> App passwords.
+# MAIL_TO is a comma-separated list, so one POST can reach several officials.
+MAIL_HOST = os.environ.get("MAIL_HOST", "smtp.gmail.com")
+MAIL_PORT = int(os.environ.get("MAIL_PORT", "587"))
+MAIL_USER = os.environ.get("MAIL_USER", "")
+MAIL_PASS = os.environ.get("MAIL_PASS", "")
+MAIL_TO = [x.strip() for x in os.environ.get("MAIL_TO", "").split(",") if x.strip()]
+SITE_NAME = os.environ.get("SITE_NAME", "Bhatkal slope 1")
+IST = 5 * 3600 + 1800
+
 # ---------------------------------------------------------------- the page
 # templates/index.html is the source you edit. It is ALSO embedded below, so a
 # deploy that uploads only app.py still works - Flask's render_template() would
@@ -273,10 +285,14 @@ td:last-child small{color:var(--faint);font-weight:400}
 
   <!-- HERO: the answer first, in words a passer-by can read -->
   <div class="card hero">
-    <div class="stateTile" id="stateTile">
+    <div class="stateTile" id="stateTile" style="position:relative">
       <div class="stWord" id="stateName">—</div>
       <div class="stPlain" id="plainAction">waiting for the first record…</div>
       <div class="stFos">FoS <b class="num" id="fos">—</b> <span id="fosWhy">—</span></div>
+      <div style="margin-top:14px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+        <button class="btn" id="mailBtn" type="button">email this alert to officials</button>
+        <span class="hint" id="mailStat" style="margin:0">present reading + next 24 h forecast</span>
+      </div>
     </div>
     <div>
       <div class="stateSub" id="stateMsg">waiting for the first record…</div>
@@ -344,7 +360,8 @@ td:last-child small{color:var(--faint);font-weight:400}
       </div>
       <canvas id="rainChart" height="110" style="width:100%;display:block;margin-top:12px"></canvas>
       <div class="hint" id="rainTrig" style="margin-top:6px">—</div>
-      <input id="rainSlider" type="range" min="0" max="150" step="1" value="0" aria-label="simulated rainfall">
+      <input id="rainSlider" type="range" min="0" max="150" step="1" value="0" aria-label="present rainfall sent to the LCD">
+      <div class="hint" id="lcdStat" style="margin:2px 0 0">slider → LCD row 4 (through ThingsBoard, 10 s)</div>
       <div class="chartHead">
         <div class="hint" id="rainNote">—</div>
         <button class="btn" id="rainLive">use live API</button>
@@ -666,6 +683,7 @@ function render(d){
   $('stateName').style.color='#94a3b8';
   $('stateTile').style.borderColor='rgba(148,163,184,.35)';
   $('plainAction').textContent='Nothing is being shown — which is the honest state.';
+  $('plainWhy').textContent='No reading has arrived, so the page has nothing to say about the ground.';
   $('plainAction').style.color='#94a3b8';
   $('stateMsg').textContent='Waiting for the first record.';
  } else if(d._stale){
@@ -718,13 +736,59 @@ function tick(){
 
 /* ---------------- demo control ---------------- */
 (function(){
- var sl=$('rainSlider'),tmr=null;
+ var sl=$('rainSlider'),tmr=null,ltr=null;
  function send(v){fetch('/api/scenario?sim='+encodeURIComponent(v)).then(function(){tick()}).catch(function(){})}
+ /* the same slider value also has to reach the physical LCD on the gateway.
+    node 2 has no web server, so it goes web -> ThingsBoard shared attribute
+    "rainNow" -> node 2 polls it every 10 s and prints it on row 4 as SIM. */
+ function postJSON(u,b){return fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},
+                                       body:JSON.stringify(b)}).then(function(r){return r.json()})}
+ function pushLcd(v){
+  $('lcdStat').textContent='sending '+v+' mm/h to the LCD…';
+  postJSON('/api/rain-override',{mm:(v==='live'?null:v)}).then(function(r){
+    if(r.ok){
+      $('lcdStat').textContent = r.sent==='auto'
+        ? 'LCD row 4 released — it goes back to the Open-Meteo value (~) within 10 s'
+        : 'LCD row 4 ← '+r.sent+' mm/h (SIM badge). Look at the board, not at this page.';
+      $('lcdStat').style.color='#34d399';
+    } else {
+      $('lcdStat').textContent='LCD not updated — '+r.error;
+      $('lcdStat').style.color='#fbbf24';
+    }
+  }).catch(function(e){
+    $('lcdStat').textContent='LCD not updated — '+e;
+    $('lcdStat').style.color='#fbbf24';
+  });
+ }
  sl.addEventListener('input',function(){
   $('rainBadge').textContent='SIMULATED';$('rainBadge').style.color='#fbbf24';
   clearTimeout(tmr);tmr=setTimeout(function(){send(sl.value)},180);
+  clearTimeout(ltr);ltr=setTimeout(function(){pushLcd(sl.value)},450);   /* after the drag */
  });
- $('rainLive').addEventListener('click',function(){send('live')});
+ $('rainLive').addEventListener('click',function(){
+  send('live');
+  clearTimeout(ltr);pushLcd('live');
+  $('lcdStat').textContent='releasing the LCD back to the API value…';
+ });
+
+ /* ---- mail the officials ---- */
+ $('mailBtn').addEventListener('click',function(){
+  var b=$('mailBtn');b.disabled=true;
+  $('mailStat').textContent='sending…';$('mailStat').style.color='';
+  postJSON('/api/alert',{kind:'both'}).then(function(r){
+    b.disabled=false;
+    if(r.ok){
+      $('mailStat').textContent='sent to '+(r.to||[]).join(', ')+' — '+(r.subject||'');
+      $('mailStat').style.color='#34d399';
+    } else {
+      $('mailStat').textContent='not sent — '+r.error;
+      $('mailStat').style.color='#fbbf24';
+    }
+  }).catch(function(e){
+    b.disabled=false;
+    $('mailStat').textContent='not sent — '+e;$('mailStat').style.color='#fbbf24';
+  });
+ });
 })();
 
 sizeCanvas();draw();
@@ -1012,6 +1076,162 @@ def attach_rain(d):
     return d
 
 
+# --------------------------------------------------------------- alert mail
+def _now_ist():
+    t = time.gmtime(time.time() + IST)
+    return time.strftime("%Y-%m-%d %H:%M", t) + " IST"
+
+
+def _when(lab):
+    """'21:00' -> 'near 21:00';  '+23 h' (simulated series) -> 'in about 23 h'."""
+    if not lab:
+        return "at an unknown hour"
+    lab = str(lab)
+    return ("in about " + lab[1:]) if lab.startswith("+") else ("near " + lab)
+
+
+def _rain_hit(series, thr):
+    """First hour whose running total reaches thr - the same rule the page uses."""
+    run, peak = 0.0, None
+    for pt in series or []:
+        run += float(pt.get("mm") or 0.0)
+        if peak is None and run >= thr:
+            peak = (pt.get("t"), round(run, 1))
+    return peak, round(run, 1)
+
+
+PLAIN_STATE = {
+    0: "The ground is holding the slope. No action needed.",
+    1: "Watch: one indicator is drifting. Keep an eye on the site.",
+    2: "Warning: the slope is marginal. Keep people and vehicles off the crest.",
+    3: "IMMINENT: treat the slope as unsafe. Move away and close the road.",
+}
+
+
+def build_alert(kind="both", note=""):
+    """Compose the mail from the SAME numbers the page shows - never re-typed."""
+    d, _ = fetch_latest()
+    d = attach_rain(d)
+    d = attach_calc(d)
+    rain = d.get("_rain") or {}
+    state = d.get("stateRaw", d.get("state")) or 0
+    try:
+        state = int(state)
+    except (TypeError, ValueError):
+        state = 0
+    sname = ["NORMAL", "WATCH", "WARNING", "IMMINENT"][max(0, min(3, state))]
+    if d.get("fos") is None:
+        sname = "NO READING"          # never dress an empty device as NORMAL
+    thr = rain.get("thr_eff_mm")
+    series = rain.get("series") or []
+    hit, total = _rain_hit(series, thr) if thr else (None, None)
+    age = d.get("_age_s")
+    live = (not d.get("_stale")) and not d.get("_errors") and d.get("fos") is not None
+    fos = d.get("fos")
+    disp = d.get("_calc", {}).get("disp", {})
+    soil_a, soil_b = d.get("_soilA"), d.get("_soilB")
+
+    def line(label, value, unit=""):
+        return "  %-26s %s%s" % (label + " ", value, unit)
+
+    L = []
+    L.append("SLOPE GUARD - landslide early warning")
+    L.append("Site: %s   Gateway: %s" % (SITE_NAME, TB_DEVICE))
+    L.append("Sent: %s" % _now_ist())
+    L.append("")
+    if kind in ("present", "both"):
+        L.append("PRESENT - measured on the slope")
+        if not live:
+            L.append("  No live reading. The device is NOT connected right now; every")
+            L.append("  number below is the last one it published, not a current value.")
+        L.append(line("State", "%s (%d)" % (sname, state) if sname != "NO READING"
+                      else "NO READING - nothing has been received"))
+        L.append(line("Factor of safety", "%.2f  (stable at or above 1.00)" % fos if isinstance(fos, (int, float)) else "no reading"))
+        if disp:
+            L.append(line("Displacement", "%.2f mm since baseline" % disp.get("value", 0)))
+            L.append(line("Distance (raw ToF)", "%.1f mm   baseline %.1f mm"
+                          % (disp.get("dist", 0), disp.get("baseline", 0))))
+        if isinstance(soil_a, (int, float)) and isinstance(soil_b, (int, float)):
+            L.append(line("Soil moisture", "crest %.1f %% / base %.1f %%" % (soil_a, soil_b)))
+        rssi = d.get("rssi")
+        L.append(line("Radio link", "LoRa 433 MHz, RSSI %s" %
+                      (("%d dBm" % rssi) if isinstance(rssi, (int, float)) else "not reported")))
+        L.append(line("Age of the reading", ("%d s" % round(age)) if age is not None else "unknown"))
+        L.append("")
+    if kind in ("forecast", "both"):
+        L.append("NEXT 24 HOURS - forecast, NOT a measurement")
+        L.append(line("Rain next 24 h", "%.1f mm" % (rain.get("next24") or 0)))
+        L.append(line("Rain past 24 h", "%.1f mm" % (rain.get("past24") or 0)))
+        if thr:
+            if rain.get("moisture_pct") is not None:
+                L.append(line("Alarm level", "%d mm  (for %.0f %% soil moisture)"
+                              % (round(thr), rain["moisture_pct"])))
+            else:
+                L.append(line("Alarm level", "%d mm" % round(thr)))
+        if hit:
+            L.append(line("Reaches the level", "%s  (%.1f mm by then)"
+                          % (_when(hit[0]), hit[1])))
+        elif total is not None:
+            L.append(line("Reaches the level", "not within 24 h  (%.1f mm forecast)" % total))
+        if rain.get("peak_hourly"):
+            L.append(line("Heaviest hour", "%.1f mm" % rain["peak_hourly"]))
+        L.append(line("Source", "Open-Meteo hourly forecast (CC BY 4.0)"))
+        L.append(line("State it implies", ["NORMAL", "WATCH", "WARNING", "IMMINENT"]
+                      [weather_mod.rain_state(rain, rain.get("moisture_pct"))] if weather_mod else "-"))
+        L.append("")
+    L.append("WHAT THIS MEANS")
+    L.append("  " + PLAIN_STATE.get(state, ""))
+    if note:
+        L.append("")
+        L.append("NOTE FROM THE SENDER")
+        L.append("  " + note)
+    L.append("")
+    L.append("About the numbers: displacement, soil moisture and the state are measured")
+    L.append("on the slope and carried by LoRa 433 MHz to the gateway. Rainfall is a")
+    L.append("forecast from the Open-Meteo API - this project has no rain gauge, so the")
+    L.append("rain figures are modelled, not measured. The alarm level falls as the soil")
+    L.append("gets wetter, because a wet slope fails on less rain.")
+    text = "\n".join(L)
+
+    subj_state = sname
+    if hit:
+        subj = "[SLOPE GUARD] %s - rain reaches the %d mm alarm level %s" % (
+            subj_state, round(thr), _when(hit[0]))
+    elif thr:
+        subj = "[SLOPE GUARD] %s - %.0f mm forecast in 24 h, alarm at %d mm" % (
+            subj_state, rain.get("next24") or 0, round(thr))
+    else:
+        subj = "[SLOPE GUARD] %s - slope status" % subj_state
+    html = ("<div style=\"font:14px/1.5 ui-monospace,monospace;white-space:pre\">"
+            + text.replace("&", "&amp;").replace("<", "&lt;") + "</div>")
+    return subj, text, html
+
+
+def smtp_send(subject, text, html=None):
+    import smtplib
+    import ssl
+    from email.message import EmailMessage
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = MAIL_USER
+    msg["To"] = ", ".join(MAIL_TO)
+    msg.set_content(text)
+    if html:
+        msg.add_alternative(html, subtype="html")
+    ctx = ssl.create_default_context()
+    if MAIL_PORT == 465:                     # implicit TLS, if 587 is blocked
+        with smtplib.SMTP_SSL(MAIL_HOST, MAIL_PORT, timeout=15, context=ctx) as s:
+            s.login(MAIL_USER, MAIL_PASS)
+            s.send_message(msg)
+        return
+    with smtplib.SMTP(MAIL_HOST, MAIL_PORT, timeout=15) as s:
+        s.ehlo()
+        s.starttls(context=ctx)
+        s.ehlo()
+        s.login(MAIL_USER, MAIL_PASS)
+        s.send_message(msg)
+
+
 # -------------------------------------------------------------------- routes
 @app.route("/")
 def index():
@@ -1080,6 +1300,70 @@ def api_scenario():
     r = weather_mod.current(RAIN_LAT, RAIN_LON)
     r["rainState"] = weather_mod.rain_state(r)
     return jsonify(r)
+
+
+@app.route("/api/alert", methods=["GET", "POST"])
+def api_alert():
+    """Mail the present state AND the next-24 h outlook to the officials list.
+
+    GET  -> is it configured, and who would get it
+    POST {"kind": "both"|"present"|"forecast", "note": "..."} -> send
+    """
+    configured = bool(MAIL_USER and MAIL_PASS and MAIL_TO)
+    if request.method == "GET":
+        return jsonify({"configured": configured, "to": MAIL_TO,
+                        "host": MAIL_HOST, "port": MAIL_PORT,
+                        "missing": [k for k, v in (("MAIL_USER", MAIL_USER),
+                                                   ("MAIL_PASS", MAIL_PASS),
+                                                   ("MAIL_TO", MAIL_TO)) if not v]})
+    if not configured:
+        return jsonify({"ok": False, "error":
+                        "mail not configured on the server: set MAIL_USER, MAIL_PASS, "
+                        "MAIL_TO (Gmail needs a 16-character app password)"}), 400
+    b = request.get_json(silent=True) or {}
+    kind = (b.get("kind") or request.args.get("kind") or "both").lower()
+    if kind not in ("both", "present", "forecast"):
+        return jsonify({"ok": False, "error": "kind must be both|present|forecast"}), 400
+    note = str(b.get("note") or "")[:300]
+    try:
+        subj, text, html = build_alert(kind, note)
+        smtp_send(subj, text, html)
+    except Exception as e:
+        return jsonify({"ok": False, "error": "%s: %s" % (type(e).__name__, e)}), 502
+    return jsonify({"ok": True, "to": MAIL_TO, "subject": subj, "kind": kind})
+
+
+@app.route("/api/rain-override", methods=["GET", "POST", "DELETE"])
+def api_rain_override():
+    """Set the value the LCD shows on row 4, without touching the board.
+
+    The website -> ThingsBoard SHARED attribute "rainNow" -> node 2 reads it
+    every 10 s with its device token -> LCD row 4 (`SIM` badge).
+    "auto" (or DELETE) hands the row back to the Open-Meteo value (`~`).
+    """
+    mm, clear = None, request.method == "DELETE"
+    if request.method == "POST":
+        b = request.get_json(silent=True) or {}
+        mm = b.get("mm", b.get("v"))
+        clear = mm in (None, "", "auto")
+    elif request.method == "GET":
+        mm = request.args.get("mm")
+        clear = mm in (None, "", "auto")
+    if not clear:
+        try:
+            mm = max(0.0, min(99.9, float(mm)))
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": "mm must be a number, or 'auto'"}), 400
+    try:
+        dev = TB.get_device_id()
+        val = "auto" if clear else round(mm, 2)
+        TB._call("POST", "/api/plugins/telemetry/DEVICE/%s/attributes/SHARED_SCOPE" % dev,
+                 {"rainNow": val}, auth=True)
+    except Exception as e:
+        return jsonify({"ok": False, "sent": None,
+                        "error": "cloud write failed: %s: %s" % (type(e).__name__, e)}), 502
+    return jsonify({"ok": True, "sent": val, "lcd_within_s": 10,
+                    "note": "node 2 reads the shared attribute every 10 s"})
 
 
 @app.route("/health")
