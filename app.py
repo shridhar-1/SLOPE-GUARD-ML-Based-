@@ -194,6 +194,7 @@ canvas{width:100%;height:150px;display:block;border-radius:12px;margin-top:6px}
 .rainGrid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:10px}
 .rainGrid div{border:1px solid var(--edge);border-radius:12px;padding:10px 12px;background:rgba(255,255,255,.02)}
 .rainGrid .v{font-size:19px;font-weight:650;margin-top:4px}
+#rainChart{height:110px}
 input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:6px;border-radius:99px;
   background:linear-gradient(90deg,#22d3ee 0%,#a3e635 55%,#fbbf24 100%);outline:none;margin:14px 0 6px}
 input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;height:20px;border-radius:50%;
@@ -341,6 +342,8 @@ td:last-child small{color:var(--faint);font-weight:400}
         <div><div class="lbl">Past 24 h</div><div class="v num" id="rainPast">—</div></div>
         <div><div class="lbl">Alarm at</div><div class="v num" id="rainThr">—</div></div>
       </div>
+      <canvas id="rainChart" height="110" style="width:100%;display:block;margin-top:12px"></canvas>
+      <div class="hint" id="rainTrig" style="margin-top:6px">—</div>
       <input id="rainSlider" type="range" min="0" max="150" step="1" value="0" aria-label="simulated rainfall">
       <div class="chartHead">
         <div class="hint" id="rainNote">—</div>
@@ -414,11 +417,54 @@ var PLAIN=[
   'The slope is close to failure. Leave the area below it and call the panchayat.']
 ];
 var hist=[],MAXH=70,lastOk=0,lastSample=null;
+var rainSeries=[],rainThr=null,rainSum=null;
 function $(i){return document.getElementById(i)}
 function fx(v,d){return (v==null||isNaN(v))?'—':Number(v).toFixed(d)}
 function dash(){return '—'}
 
 /* ---------------- chart ---------------- */
+/* ---- next 24 h trigger strip ------------------------------------------
+ * Bars = rainfall per hour, the line = the alarm level for the CURRENT soil
+ * moisture. The question a reader actually has is "when would it trip?", so
+ * the caption names the hour at which the running total reaches the line. */
+function drawRain(){
+ var c=$('rainChart'); if(!c)return;
+ var dpr=Math.min(2,window.devicePixelRatio||1), W=c.clientWidth||600, H=110;
+ c.width=Math.round(W*dpr); c.height=Math.round(H*dpr);
+ var x=c.getContext('2d'); x.setTransform(dpr,0,0,dpr,0,0);
+ x.clearRect(0,0,W,H);
+ var s=rainSeries||[], n=s.length;
+ if(!n){ x.fillStyle='rgba(142,160,187,.8)'; x.font='12px ui-monospace,monospace';
+         x.fillText('no forecast yet',8,H/2); return; }
+ var thr=(rainThr==null?103:rainThr);
+ var cum=[], run=0;
+ for(var i=0;i<n;i++){ run+=Number(s[i].mm||0); cum.push(run); }
+ var top=Math.max(thr, cum[n-1])*1.12 || 1;
+ var padB=16, padT=8, bw=W/n;
+ var yOf=function(v){ return H-padB-((v/top)*(H-padB-padT)); };
+ /* hourly bars (scaled to the same axis as the cumulative line would hide
+    them, so bars show mm/h on their own small scale at the bottom third) */
+ var maxBar=Math.max.apply(null,s.map(function(o){return Number(o.mm||0)}))||1;
+ for(i=0;i<n;i++){
+   var h=(Number(s[i].mm||0)/maxBar)*(H*0.22);
+   x.fillStyle='rgba(34,211,238,.45)';
+   x.fillRect(i*bw+1, H-padB-h, Math.max(1,bw-2), h);
+ }
+ /* cumulative curve */
+ x.beginPath();
+ for(i=0;i<n;i++){ var X=i*bw+bw/2, Y=(H-padB)-((cum[i]/top)*(H-padB-padT));
+                   i?x.lineTo(X,Y):x.moveTo(X,Y); }
+ x.strokeStyle='#22d3ee'; x.lineWidth=2.2; x.lineJoin='round'; x.stroke();
+ /* alarm level */
+ var yl=(H-padB)-((thr/top)*(H-padB-padT));
+ x.setLineDash([5,4]); x.strokeStyle='rgba(251,191,36,.9)'; x.lineWidth=1.5;
+ x.beginPath(); x.moveTo(0,yl); x.lineTo(W,yl); x.stroke(); x.setLineDash([]);
+ x.fillStyle='rgba(251,191,36,.95)'; x.font='11px ui-monospace,monospace';
+ x.fillText('alarm '+Math.round(thr)+' mm', 4, yl-5);
+ /* hour ticks every 6 h */
+ x.fillStyle='rgba(142,160,187,.75)'; x.font='10px ui-monospace,monospace';
+ for(i=0;i<n;i+=6) x.fillText(s[i].t, i*bw+2, H-4);
+}
 function sizeCanvas(){
  var c=$('spark'),w=c.clientWidth||700,dpr=Math.min(2,window.devicePixelRatio||1);
  c.width=Math.round(w*dpr);c.height=Math.round(200*dpr*0.75);
@@ -554,8 +600,8 @@ function render(d){
  $('r-distA').innerHTML=d._distA==null?'— <small>not in cloud telemetry</small>':fx(d._distA,1)+' <small>mm</small>';
  $('r-distB').innerHTML=d._distB==null?'— <small>not in cloud telemetry</small>':fx(d._distB,1)+' <small>mm</small>';
  $('r-base').innerHTML=(d._calc&&d._calc.disp)?fx(d._calc.disp.baseline,1)+' <small>mm</small>':'—';
- $('r-soilA').innerHTML=d._soilA==null?'— <small>add SLOPE_URL</small>':fx(d._soilA,2)+' <small>%</small>';
- $('r-soilB').innerHTML=d._soilB==null?'— <small>add SLOPE_URL</small>':fx(d._soilB,2)+' <small>%</small>';
+ $('r-soilA').innerHTML=d._soilA==null?'— <small>not in telemetry</small>':fx(d._soilA,2)+' <small>%</small>';
+ $('r-soilB').innerHTML=d._soilB==null?'— <small>not in telemetry</small>':fx(d._soilB,2)+' <small>%</small>';
  $('r-spread').innerHTML=(d._calc&&d._calc.theta)?fx(d._calc.theta.spread,2)+' <small>%</small>':'—';
  $('r-tilt').innerHTML=d._tilt==null?'— <small>not fitted (ENABLE_IMU 0)</small>':fx(d._tilt,2)+' <small>deg</small>';
  $('r-fault').innerHTML=(d._faultA==null&&d._faultB==null)?'— <small>not published</small>'
@@ -587,6 +633,19 @@ function render(d){
      +' · CC BY 4.0 · cached 10 min.';
   $('prain').textContent=fx(r.past24+r.next24,1)+' mm';
   $('pthr').textContent=fx(thrEff,0)+' mm';
+  /* next-24h trigger strip */
+  rainSeries=(r.series&&r.series.length)?r.series:[];
+  rainThr=thrEff;
+  drawRain();
+  var cum=0,i=0,hit=-1;
+  for(i=0;i<rainSeries.length;i++){ cum+=Number(rainSeries[i].mm||0);
+    if(hit<0&&cum>=thrEff)hit=i; }
+  $('rainTrig').textContent=(hit>=0)
+    ? 'Cumulative rain reaches the '+fx(thrEff,0)+' mm alarm level at ~'
+      +rainSeries[hit].t+' ('+fx(cum,1)+' mm by then).'
+    : 'Not enough rain in the next 24 h: '+fx(r.next24,1)+' mm of the '
+      +fx(thrEff,0)+' mm needed'+(r.peak_hourly?' · heaviest hour '
+      +fx(r.peak_hourly,1)+' mm':'')+'.';
  }
 
  /* source + live pill */
@@ -595,7 +654,21 @@ function render(d){
  else{$('src').textContent='offline';}
  /* ---- connected / not connected ---- */
  var ageS=(d._age_s==null?0:d._age_s);
- if(d._stale){
+ var empty=(d.fos==null&&d.count==null);
+ if(d._stale&&empty){
+  /* no record has ever been received - not "last known", just absent */
+  $('dot').className='dot off';
+  $('ltxt').textContent='NOT CONNECTED';
+  $('offline').style.display='block';
+  $('offlineTxt').innerHTML='No reading has been received yet. The device has not published to the cloud, '
+    +'so nothing below is a measurement.';
+  $('stateName').textContent='NO DATA';
+  $('stateName').style.color='#94a3b8';
+  $('stateTile').style.borderColor='rgba(148,163,184,.35)';
+  $('plainAction').textContent='Nothing is being shown — which is the honest state.';
+  $('plainAction').style.color='#94a3b8';
+  $('stateMsg').textContent='Waiting for the first record.';
+ } else if(d._stale){
   $('dot').className='dot off';
   $('ltxt').textContent='NOT CONNECTED';
   $('offline').style.display='block';
@@ -655,7 +728,7 @@ function tick(){
 })();
 
 sizeCanvas();draw();
-window.addEventListener('resize',function(){sizeCanvas();draw()});
+window.addEventListener('resize',function(){sizeCanvas();draw();drawRain()});
 tick();setInterval(tick,3000);
 </script>
 </body>
