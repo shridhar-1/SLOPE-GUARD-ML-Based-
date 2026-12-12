@@ -194,10 +194,14 @@ td:last-child small{color:var(--faint);font-weight:400}
 
   <!-- HERO: the answer first, in words a passer-by can read -->
   <div class="card hero">
-    <div class="stateTile" id="stateTile">
+    <div class="stateTile" id="stateTile" style="position:relative">
       <div class="stWord" id="stateName">—</div>
       <div class="stPlain" id="plainAction">waiting for the first record…</div>
       <div class="stFos">FoS <b class="num" id="fos">—</b> <span id="fosWhy">—</span></div>
+      <div style="margin-top:14px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+        <button class="btn" id="mailBtn" type="button">email this alert to officials</button>
+        <span class="hint" id="mailStat" style="margin:0">present reading + next 24 h forecast</span>
+      </div>
     </div>
     <div>
       <div class="stateSub" id="stateMsg">waiting for the first record…</div>
@@ -265,7 +269,8 @@ td:last-child small{color:var(--faint);font-weight:400}
       </div>
       <canvas id="rainChart" height="110" style="width:100%;display:block;margin-top:12px"></canvas>
       <div class="hint" id="rainTrig" style="margin-top:6px">—</div>
-      <input id="rainSlider" type="range" min="0" max="150" step="1" value="0" aria-label="simulated rainfall">
+      <input id="rainSlider" type="range" min="0" max="150" step="1" value="0" aria-label="present rainfall sent to the LCD">
+      <div class="hint" id="lcdStat" style="margin:2px 0 0">slider → LCD row 4 (through ThingsBoard, 10 s)</div>
       <div class="chartHead">
         <div class="hint" id="rainNote">—</div>
         <button class="btn" id="rainLive">use live API</button>
@@ -587,6 +592,7 @@ function render(d){
   $('stateName').style.color='#94a3b8';
   $('stateTile').style.borderColor='rgba(148,163,184,.35)';
   $('plainAction').textContent='Nothing is being shown — which is the honest state.';
+  $('plainWhy').textContent='No reading has arrived, so the page has nothing to say about the ground.';
   $('plainAction').style.color='#94a3b8';
   $('stateMsg').textContent='Waiting for the first record.';
  } else if(d._stale){
@@ -639,18 +645,64 @@ function tick(){
 
 /* ---------------- demo control ---------------- */
 (function(){
- var sl=$('rainSlider'),tmr=null;
+ var sl=$('rainSlider'),tmr=null,ltr=null;
  function send(v){fetch('/api/scenario?sim='+encodeURIComponent(v)).then(function(){tick()}).catch(function(){})}
+ /* the same slider value also has to reach the physical LCD on the gateway.
+    node 2 has no web server, so it goes web -> ThingsBoard shared attribute
+    "rainNow" -> node 2 polls it every 10 s and prints it on row 4 as SIM. */
+ function postJSON(u,b){return fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},
+                                       body:JSON.stringify(b)}).then(function(r){return r.json()})}
+ function pushLcd(v){
+  $('lcdStat').textContent='sending '+v+' mm/h to the LCD…';
+  postJSON('/api/rain-override',{mm:(v==='live'?null:v)}).then(function(r){
+    if(r.ok){
+      $('lcdStat').textContent = r.sent==='auto'
+        ? 'LCD row 4 released — it goes back to the Open-Meteo value (~) within 10 s'
+        : 'LCD row 4 ← '+r.sent+' mm/h (SIM badge). Look at the board, not at this page.';
+      $('lcdStat').style.color='#34d399';
+    } else {
+      $('lcdStat').textContent='LCD not updated — '+r.error;
+      $('lcdStat').style.color='#fbbf24';
+    }
+  }).catch(function(e){
+    $('lcdStat').textContent='LCD not updated — '+e;
+    $('lcdStat').style.color='#fbbf24';
+  });
+ }
  sl.addEventListener('input',function(){
   $('rainBadge').textContent='SIMULATED';$('rainBadge').style.color='#fbbf24';
   clearTimeout(tmr);tmr=setTimeout(function(){send(sl.value)},180);
+  clearTimeout(ltr);ltr=setTimeout(function(){pushLcd(sl.value)},450);   /* after the drag */
  });
- $('rainLive').addEventListener('click',function(){send('live')});
+ $('rainLive').addEventListener('click',function(){
+  send('live');
+  clearTimeout(ltr);pushLcd('live');
+  $('lcdStat').textContent='releasing the LCD back to the API value…';
+ });
+
+ /* ---- mail the officials ---- */
+ $('mailBtn').addEventListener('click',function(){
+  var b=$('mailBtn');b.disabled=true;
+  $('mailStat').textContent='sending…';$('mailStat').style.color='';
+  postJSON('/api/alert',{kind:'both'}).then(function(r){
+    b.disabled=false;
+    if(r.ok){
+      $('mailStat').textContent='sent to '+(r.to||[]).join(', ')+' — '+(r.subject||'');
+      $('mailStat').style.color='#34d399';
+    } else {
+      $('mailStat').textContent='not sent — '+r.error;
+      $('mailStat').style.color='#fbbf24';
+    }
+  }).catch(function(e){
+    b.disabled=false;
+    $('mailStat').textContent='not sent — '+e;$('mailStat').style.color='#fbbf24';
+  });
+ });
 })();
 
 sizeCanvas();draw();
 window.addEventListener('resize',function(){sizeCanvas();draw();drawRain()});
 tick();setInterval(tick,3000);
 </script>
-<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a68a36cafe24c3e9',t:'MTc5NzA1MjEzNg=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a68a36cafe24c3e9',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a68a622d3b947f46',t:'MTc5NzA1MzkxMw=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a68a622d3b947f46',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
 </html>
